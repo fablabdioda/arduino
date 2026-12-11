@@ -1,0 +1,136 @@
+#include <EEPROM.h>
+
+const int PIN_A = 9;      // przewód 1 (przez R) albo IN1 mostka
+const int PIN_B = 10;     // przewód 2 albo IN2 mostka
+const int BTN   = 2;      // przycisk do GND
+
+const unsigned long FRAME_US = 2000;   // 500 Hz – multipleks A/B bez migotania
+const int NUM_MODES = 8;
+const float BR_LEVELS[] = {1.0, 0.5, 0.2};
+
+int mode = 0;
+int brIdx = 0;
+volatile float levelA = 0, levelB = 0;   // 0..1, po korekcji gamma i jasności
+
+// ---------- sterowanie łańcuchem ----------
+// W każdej ramce 2 ms: pierwsza połowa = polaryzacja A, druga = polaryzacja B.
+// Szerokość impulsu w każdej połówce = jasność danej grupy.
+void render() {
+  unsigned long ph = micros() % FRAME_US;
+  unsigned long half = FRAME_US / 2;
+  bool aOn = false, bOn = false;
+  if (ph < half) aOn = ph < (unsigned long)(levelA * half);
+  else           bOn = (ph - half) < (unsigned long)(levelB * half);
+
+  if (aOn)      { digitalWrite(PIN_B, LOW);  digitalWrite(PIN_A, HIGH); }
+  else if (bOn) { digitalWrite(PIN_A, LOW);  digitalWrite(PIN_B, HIGH); }
+  else          { digitalWrite(PIN_A, LOW);  digitalWrite(PIN_B, LOW);  }
+}
+
+void setLevels(float a, float b) {
+  float br = BR_LEVELS[brIdx];
+  a = constrain(a, 0.0, 1.0);
+  b = constrain(b, 0.0, 1.0);
+  levelA = a * a * br;     // gamma ~2 – płynniejsze ściemnianie dla oka
+  levelB = b * b * br;
+}
+
+// ---------- efekty ----------
+float tw_curA = 0, tw_curB = 0, tw_tgtA = 0, tw_tgtB = 0;
+
+void updateEffect() {
+  unsigned long t = millis();
+  float s;
+  switch (mode) {
+    case 0:   // naprzemiennie co 0,5 s
+      if ((t / 500) % 2) setLevels(1, 0); else setLevels(0, 1);
+      break;
+
+    case 1:   // obie grupy świecą
+      setLevels(1, 1);
+      break;
+
+    case 2:   // wspólny oddech (okres 4 s)
+      s = 0.5 - 0.5 * cos(2 * PI * t / 4000.0);
+      setLevels(s, s);
+      break;
+
+    case 3:   // przenikanie A <-> B (okres 3 s)
+      s = 0.5 - 0.5 * cos(2 * PI * t / 3000.0);
+      setLevels(s, 1 - s);
+      break;
+
+    case 4:   // szybki pościg (okres 0,6 s)
+      s = 0.5 - 0.5 * cos(2 * PI * t / 600.0);
+      setLevels(s, 1 - s);
+      break;
+
+    case 5: { // migotanie – losowe cele, płynne dojście
+      static unsigned long next = 0;
+      if (t > next) {
+        tw_tgtA = random(10, 101) / 100.0;
+        tw_tgtB = random(10, 101) / 100.0;
+        next = t + random(80, 300);
+      }
+      tw_curA += (tw_tgtA - tw_curA) * 0.15;
+      tw_curB += (tw_tgtB - tw_curB) * 0.15;
+      setLevels(tw_curA, tw_curB);
+      break;
+    }
+
+    case 6: { // stroboskop: błysk A, błysk B, przerwa
+      unsigned long p = t % 600;
+      if (p < 40)                 setLevels(1, 0);
+      else if (p >= 100 && p < 140) setLevels(0, 1);
+      else                        setLevels(0, 0);
+      break;
+    }
+
+    default:  // wyłączone
+      setLevels(0, 0);
+      break;
+  }
+}
+
+// ---------- przycisk ----------
+void handleButton() {
+  static bool lastStable = HIGH, lastRead = HIGH;
+  static unsigned long changedAt = 0, pressedAt = 0;
+  bool r = digitalRead(BTN);
+  unsigned long t = millis();
+
+  if (r != lastRead) { lastRead = r; changedAt = t; }
+  if (t - changedAt < 25 || r == lastStable) return;   // debounce 25 ms
+
+  lastStable = r;
+  if (r == LOW) {
+    pressedAt = t;                         // wciśnięty
+  } else {                                 // puszczony
+    if (t - pressedAt > 600) {
+      brIdx = (brIdx + 1) % 3;             // długie: jasność
+    } else {
+      mode = (mode + 1) % NUM_MODES;       // krótkie: tryb
+      EEPROM.update(0, mode);
+    }
+  }
+}
+
+void setup() {
+  pinMode(PIN_A, OUTPUT);
+  pinMode(PIN_B, OUTPUT);
+  pinMode(BTN, INPUT_PULLUP);
+  randomSeed(analogRead(A0));
+
+  int saved = EEPROM.read(0);
+  mode = (saved < NUM_MODES) ? saved : 0;
+}
+
+void loop() {
+  static unsigned long lastFx = 0;
+  if (millis() - lastFx >= 10) {   // efekty co 10 ms, żeby nie zakłócać multipleksu
+    lastFx = millis();
+    handleButton();
+    updateEffect();
+  }
+  render();                        // jak najczęściej
+}
